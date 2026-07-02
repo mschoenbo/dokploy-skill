@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Thin wrapper around the Dokploy REST API.
+# Usage:
+#   dokploy setup [--url <url>] [--key <key>]   first-time setup: hidden key input, validates, writes config
+#   dokploy get  <endpoint> [key=value ...]     e.g. dokploy get environment.byProjectId projectId=abc
+#   dokploy post <endpoint> ['<json-body>']     e.g. dokploy post project.create '{"name":"demo"}'
+set -euo pipefail
+
+CONFIG_DIR="${DOKPLOY_CONFIG_DIR:-$HOME/.config/dokploy}"
+CONFIG="$CONFIG_DIR/env"
+
+script_path="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+
+# Environment variables take precedence over the config file (useful for CI)
+env_url="${DOKPLOY_URL:-}"; env_key="${DOKPLOY_API_KEY:-}"
+[ -f "$CONFIG" ] && . "$CONFIG"
+DOKPLOY_URL="${env_url:-${DOKPLOY_URL:-}}"
+DOKPLOY_API_KEY="${env_key:-${DOKPLOY_API_KEY:-}}"
+
+cmd="${1:-}"
+
+if [ "$cmd" = "setup" ]; then
+  shift
+  url="$DOKPLOY_URL"; key=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --url) url="$2"; shift 2 ;;
+      --key) key="$2"; shift 2 ;;
+      *) echo "usage: dokploy setup [--url <url>] [--key <key>]" >&2; exit 1 ;;
+    esac
+  done
+  if [ -z "$url" ]; then
+    [ -t 0 ] || { echo "No terminal for input. Run in your own terminal: $script_path setup" >&2; exit 1; }
+    read -rp "Dokploy URL (e.g. https://dokploy.example.com): " url
+  fi
+  if [ -z "$key" ]; then
+    [ -t 0 ] || { echo "No terminal for hidden key input. Run in your own terminal: $script_path setup" >&2; exit 1; }
+    echo "Generate a key at: ${url%/}/dashboard/settings/profile (section API/CLI)"
+    read -rsp "API key (input hidden): " key; echo
+  fi
+  # shellcheck disable=SC2086
+  if ! curl -sfS ${DOKPLOY_CURL_OPTS:-} -o /dev/null -H "x-api-key: $key" "${url%/}/api/project.all"; then
+    echo "Validation failed — URL or API key incorrect." >&2
+    echo "(Self-signed/internal CA? Set DOKPLOY_CURL_OPTS=\"--cacert /path/to/ca.pem\" and retry.)" >&2
+    exit 1
+  fi
+  mkdir -p "$CONFIG_DIR"
+  {
+    echo "DOKPLOY_URL=$url"
+    echo "DOKPLOY_API_KEY=$key"
+    if [ -n "${DOKPLOY_CURL_OPTS:-}" ]; then
+      echo "DOKPLOY_CURL_OPTS=\"$DOKPLOY_CURL_OPTS\""
+    fi
+  } > "$CONFIG"
+  chmod 600 "$CONFIG"
+  echo "OK — key validated, config saved to $CONFIG"
+  exit 0
+fi
+
+: "${DOKPLOY_URL:?DOKPLOY_URL missing - run: $script_path setup}"
+if [ -z "$DOKPLOY_API_KEY" ]; then
+  echo "DOKPLOY_API_KEY missing — run this once in your own terminal:" >&2
+  echo "  $script_path setup" >&2
+  exit 1
+fi
+
+endpoint="${2:-}"
+if [ -z "$endpoint" ]; then
+  echo "usage: dokploy setup | get|post <endpoint> [key=value ...|json-body]" >&2
+  exit 1
+fi
+shift 2
+
+url="${DOKPLOY_URL%/}/api/$endpoint"
+
+# shellcheck disable=SC2086  # DOKPLOY_CURL_OPTS is intentionally word-split
+case "$cmd" in
+  get)
+    args=()
+    for kv in "$@"; do args+=(--data-urlencode "$kv"); done
+    curl -sfS ${DOKPLOY_CURL_OPTS:-} -G "${args[@]}" -H "x-api-key: $DOKPLOY_API_KEY" "$url"
+    ;;
+  post)
+    body="${1:-}"
+    [ -z "$body" ] && body='{}'
+    curl -sfS ${DOKPLOY_CURL_OPTS:-} -X POST -H "Content-Type: application/json" \
+      -H "x-api-key: $DOKPLOY_API_KEY" -d "$body" "$url"
+    ;;
+  *)
+    echo "usage: dokploy setup | get|post <endpoint> [key=value ...|json-body]" >&2
+    exit 1
+    ;;
+esac
+echo
