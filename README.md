@@ -32,8 +32,14 @@ Then run the one-time setup **in your own terminal** (the API key is read with h
 validated against your instance, and stored in `~/.config/dokploy/env`, mode 600):
 
 ```bash
-~/.claude/skills/dokploy-skill/scripts/dokploy setup
+~/.agents/skills/dokploy-skill/scripts/dokploy setup
 ```
+
+`~/.agents/skills/` is the shared directory the skills CLI uses for Codex and most other
+agents. Some agents keep their own copy instead (Claude Code:
+`~/.claude/skills/dokploy-skill/...`) - any copy works, they all share the same config in
+`~/.config/dokploy/`. Not sure where it landed? Just ask your agent to "set up dokploy";
+the skill tells it to point you to the right path.
 
 Generate the API key in Dokploy under Settings → Profile → API/CLI.
 `DOKPLOY_URL` / `DOKPLOY_API_KEY` environment variables override the config file (useful in CI).
