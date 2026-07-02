@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Thin wrapper around the Dokploy REST API.
 # Usage:
-#   dokploy setup [--url <url>] [--key <key>]   first-time setup: hidden key input, validates, writes config
+#   dokploy setup [--url <url>] [--key <key>] [--pin-ca]
+#       First-time setup: hidden key input, validates against the instance, writes config.
+#       If the instance uses a self-signed/internal CA, setup offers to pin the server's
+#       certificate chain automatically (or pass --pin-ca to skip the prompt).
 #   dokploy get  <endpoint> [key=value ...]     e.g. dokploy get environment.byProjectId projectId=abc
 #   dokploy post <endpoint> ['<json-body>']     e.g. dokploy post project.create '{"name":"demo"}'
 set -euo pipefail
@@ -21,12 +24,13 @@ cmd="${1:-}"
 
 if [ "$cmd" = "setup" ]; then
   shift
-  url="$DOKPLOY_URL"; key=""
+  url="$DOKPLOY_URL"; key=""; pin_ca=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --url) url="$2"; shift 2 ;;
       --key) key="$2"; shift 2 ;;
-      *) echo "usage: dokploy setup [--url <url>] [--key <key>]" >&2; exit 1 ;;
+      --pin-ca) pin_ca=1; shift ;;
+      *) echo "usage: dokploy setup [--url <url>] [--key <key>] [--pin-ca]" >&2; exit 1 ;;
     esac
   done
   if [ -z "$url" ]; then
@@ -38,12 +42,47 @@ if [ "$cmd" = "setup" ]; then
     echo "Generate a key at: ${url%/}/dashboard/settings/profile (section API/CLI)"
     read -rsp "API key (input hidden): " key; echo
   fi
-  # shellcheck disable=SC2086
-  if ! curl -sfS ${DOKPLOY_CURL_OPTS:-} -o /dev/null -H "x-api-key: $key" "${url%/}/api/project.all"; then
-    echo "Validation failed — URL or API key incorrect." >&2
-    echo "(Self-signed/internal CA? Set DOKPLOY_CURL_OPTS=\"--cacert /path/to/ca.pem\" and retry.)" >&2
+
+  validate() {
+    # shellcheck disable=SC2086
+    curl -sf ${DOKPLOY_CURL_OPTS:-} -o /dev/null -H "x-api-key: $key" "${url%/}/api/project.all"
+  }
+
+  set +e; validate; rc=$?; set -e
+
+  # curl exit 60: server certificate not trusted (self-signed or internal CA)
+  if [ "$rc" -eq 60 ]; then
+    echo "TLS validation failed - the instance uses a certificate your system does not trust" >&2
+    echo "(self-signed or internal CA)." >&2
+    if [ "$pin_ca" -ne 1 ]; then
+      if [ -t 0 ]; then
+        read -rp "Fetch and pin the server's certificate chain now? [y/N] " answer
+        [ "$answer" = "y" ] || [ "$answer" = "Y" ] || { echo "Aborted. Alternatively set DOKPLOY_CURL_OPTS=\"--cacert /path/to/ca.pem\"." >&2; exit 1; }
+      else
+        echo "Re-run with --pin-ca to pin the chain, or set DOKPLOY_CURL_OPTS=\"--cacert /path/to/ca.pem\"." >&2
+        exit 1
+      fi
+    fi
+    command -v openssl >/dev/null || { echo "openssl is required for CA pinning." >&2; exit 1; }
+    hostport="${url#*://}"; hostport="${hostport%%/*}"
+    host="${hostport%%:*}"
+    port="${hostport##*:}"; [ "$port" = "$host" ] && port=443
+    mkdir -p "$CONFIG_DIR"
+    openssl s_client -connect "$host:$port" -servername "$host" -showcerts </dev/null 2>/dev/null \
+      | awk '/BEGIN CERT/,/END CERT/' > "$CONFIG_DIR/ca-chain.pem"
+    [ -s "$CONFIG_DIR/ca-chain.pem" ] || { echo "Could not fetch a certificate chain from $host:$port." >&2; exit 1; }
+    echo "Pinned chain ($CONFIG_DIR/ca-chain.pem). Certificate presented by the server:"
+    openssl x509 -in "$CONFIG_DIR/ca-chain.pem" -noout -subject -issuer -enddate | sed 's/^/  /'
+    echo "Note: this trusts the certificate the server presented right now (trust-on-first-use)."
+    DOKPLOY_CURL_OPTS="--cacert $CONFIG_DIR/ca-chain.pem"
+    set +e; validate; rc=$?; set -e
+  fi
+
+  if [ "$rc" -ne 0 ]; then
+    echo "Validation failed - URL or API key incorrect (curl exit $rc)." >&2
     exit 1
   fi
+
   mkdir -p "$CONFIG_DIR"
   {
     echo "DOKPLOY_URL=$url"
@@ -53,13 +92,13 @@ if [ "$cmd" = "setup" ]; then
     fi
   } > "$CONFIG"
   chmod 600 "$CONFIG"
-  echo "OK — key validated, config saved to $CONFIG"
+  echo "OK - key validated, config saved to $CONFIG"
   exit 0
 fi
 
 : "${DOKPLOY_URL:?DOKPLOY_URL missing - run: $script_path setup}"
 if [ -z "$DOKPLOY_API_KEY" ]; then
-  echo "DOKPLOY_API_KEY missing — run this once in your own terminal:" >&2
+  echo "DOKPLOY_API_KEY missing - run this once in your own terminal:" >&2
   echo "  $script_path setup" >&2
   exit 1
 fi
